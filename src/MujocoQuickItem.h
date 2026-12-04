@@ -1149,6 +1149,10 @@ private:
         int       trackedBodyId = -1;
         int       trackedSiteId = -1;
         QString   trackedSiteName;
+        // trackedSiteName 的解析结果对哪个模型 / 哪一版名字缓存有效：
+        // 模型重编译或重加载后 site id 可能变，靠它判断是否需要重新 mj_name2id。
+        const mjModel* trackedSiteModel = nullptr;
+        int            trackedSiteGen   = -1;
         double    minDistance = 0.0;
         // 每个采样点携带一个“抬笔”标记：gapBefore==true 表示不与上一个点连线，
         // 用于把非连续的采样段（如工艺开→关之间的移动）断开，避免跨段的假连线。
@@ -1209,6 +1213,41 @@ private:
     QVector<double> m_jointValues;
     // 关节值的角度单位（true=度 / false=弧度）。
     bool        m_jointValuesDegrees = true;
+
+    // ------------------------------------------------------------------
+    // 对象名字缓存（只在持有 m_sim->mtx 时访问；实际使用方是渲染线程）
+    // ------------------------------------------------------------------
+    // onFrameRendered() 每帧都要给接触点/关节/跟踪 site 取名字。mj_id2name 本身只是
+    // 一次二分查找，但把结果 QString::fromUtf8 一遍会分配内存 —— 接触点多时每帧
+    // 成百上千次分配，而且是在持锁期间做（会挤占物理线程）。这里按 id 缓存 QString：
+    // 几何体/body 名字**懒解析**（isNull = 未解析），关节面板的名字/类型/qpos 地址
+    // 在模型变化时一次算好，之后每帧只更新数值。
+    // 有效性：m_nameCacheDirty（加载 / mj_recompile / 关闭场景时置位）或 mjModel
+    // 指针变化时整体重建。m_nameCacheGen 每次重建 +1，供轨迹的 site id 缓存判断失效。
+    struct ModelNameCache {
+        const mjModel*       model = nullptr;
+        std::vector<QString> geom;   // 按 geom id（懒解析；isNull 表示未解析）
+        std::vector<QString> body;   // 按 body id（同上）
+        QStringList          panelNames;   // 只含 hinge/slide（面板顺序）
+        QVector<int>         panelTypes;
+        QVector<int>         panelQposAdr;
+        // gizmo 跟踪 site 的解析缓存（名字变化时重解析）。
+        QString              siteName;
+        int                  siteId = -1;
+        int                  gen    = 0;
+    };
+    mutable ModelNameCache m_nameCache;
+    mutable bool           m_nameCacheDirty = true;
+
+    // 模型变化时（加载 / 重编译 / 关闭场景）调用：下一帧整体重建名字缓存。
+    void invalidateNameCache();
+    // 以下四个都要求在持 m_sim->mtx 时调用。
+    void ensureNameCacheLocked(const mjModel* m) const;
+    const QString& cachedGeomNameLocked(const mjModel* m, int geomId) const;
+    const QString& cachedBodyNameLocked(const mjModel* m, int bodyId) const;
+    int  resolveSiteIdLocked(const mjModel* m, const QString& siteName) const;
+    // 与文件内的无缓存版本语义一致，只是名字走缓存（onFrameRendered 专用）。
+    QList<ContactInfo> buildContactSnapshotLocked(mjModel* m, mjData* d) const;
 
     // ------------------------------------------------------------------
     // 点云状态（GPU GL_POINTS 叠加层）

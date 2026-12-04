@@ -327,6 +327,7 @@ void MujocoQuickItem::closeScene() {
     }
     m_trajectories.clear();
     m_staticVisualGeomCount = 0;
+    invalidateNameCache();   // 模型即将销毁：名字缓存（含 site id）全部失效
     {
         // 渲染线程已 join，这里清掉批量线段，避免下次加载前残留旧场景的轨迹。
         std::lock_guard<std::mutex> lk(m_trajLineMtx);
@@ -1020,6 +1021,7 @@ QVariantList MujocoQuickItem::addPrimitiveRequests(const QVariantList& types,
 
         mj_deleteSpec(m_editSpec);
         m_editSpec = spec;
+        invalidateNameCache();   // 重编译可能新增 body/geom：名字缓存重建
         // mj_recompile 之后 sim.qpos_ / qpos_prev_ 仍然保持旧 nq 大小，
         // 必须立刻 resize 到新 nq 并从 d->qpos 同步：否则 Simulate::Sync()
         // 在 [old_nq, new_nq) 范围会读到越界内存（可能为 0），并把它写回
@@ -1372,13 +1374,97 @@ bool MujocoQuickItem::buildGizmoCameraLocked(QMatrix4x4& viewProj, QVector3D& ca
     return true;
 }
 
+// ===========================================================================
+// 对象名字缓存（每帧采样用，见头文件 ModelNameCache 的说明）
+// ===========================================================================
+namespace {
+const QString& emptyNameRef() { static const QString s; return s; }
+} // namespace
+
+void MujocoQuickItem::invalidateNameCache() {
+    // 在持 m_sim->mtx 时调用（加载 / mj_recompile / 关闭场景），下一帧整体重建。
+    m_nameCacheDirty = true;
+}
+
+void MujocoQuickItem::ensureNameCacheLocked(const mjModel* m) const {
+    ModelNameCache& c = m_nameCache;
+    if (!m_nameCacheDirty && c.model == m) return;
+
+    m_nameCacheDirty = false;
+    c.model = m;
+    c.gen  += 1;              // 让依赖名字缓存的派生缓存（轨迹 site id）失效
+    c.geom.clear();
+    c.body.clear();
+    c.panelNames.clear();
+    c.panelTypes.clear();
+    c.panelQposAdr.clear();
+    c.siteName.clear();
+    c.siteId = -1;
+    if (!m) return;
+
+    // 几何体/body 名字懒解析：只按 id 占位，不立刻为每个对象造 QString。
+    c.geom.resize(static_cast<size_t>(m->ngeom));
+    c.body.resize(static_cast<size_t>(m->nbody));
+
+    // 关节面板只显示单自由度关节；名字 / 类型 / qpos 地址一次算好，
+    // 之后每帧只更新数值（不再重复 mj_id2name + QString::fromUtf8）。
+    for (int i = 0; i < m->njnt; ++i) {
+        const int type = m->jnt_type[i];
+        if (type != mjJNT_HINGE && type != mjJNT_SLIDE) continue;
+        const char* raw = mj_id2name(m, mjOBJ_JOINT, i);
+        c.panelNames.append(raw && raw[0] ? QString::fromUtf8(raw)
+                                          : QStringLiteral("joint_%1").arg(i));
+        c.panelTypes.append(type);
+        c.panelQposAdr.append(m->jnt_qposadr[i]);
+    }
+}
+
+const QString& MujocoQuickItem::cachedGeomNameLocked(const mjModel* m, int geomId) const {
+    if (!m || geomId < 0 || geomId >= m->ngeom
+        || geomId >= static_cast<int>(m_nameCache.geom.size()))
+        return emptyNameRef();
+    QString& s = m_nameCache.geom[static_cast<size_t>(geomId)];
+    if (s.isNull()) {   // 未解析（有效 id 一定会被填成真名或 "#id"，不会是空串）
+        const char* n = mj_id2name(m, mjOBJ_GEOM, geomId);
+        s = (n && n[0] != '\0') ? QString::fromUtf8(n)
+                                : QStringLiteral("#%1").arg(geomId);
+    }
+    return s;
+}
+
+const QString& MujocoQuickItem::cachedBodyNameLocked(const mjModel* m, int bodyId) const {
+    if (!m || bodyId < 0 || bodyId >= m->nbody
+        || bodyId >= static_cast<int>(m_nameCache.body.size()))
+        return emptyNameRef();
+    QString& s = m_nameCache.body[static_cast<size_t>(bodyId)];
+    if (s.isNull()) {
+        const char* n = mj_id2name(m, mjOBJ_BODY, bodyId);
+        s = (n && n[0] != '\0') ? QString::fromUtf8(n)
+                                : QStringLiteral("#%1").arg(bodyId);
+    }
+    return s;
+}
+
+int MujocoQuickItem::resolveSiteIdLocked(const mjModel* m, const QString& siteName) const {
+    if (!m) return -1;
+    ModelNameCache& c = m_nameCache;
+    if (c.siteName != siteName) {
+        c.siteName = siteName;
+        c.siteId = siteName.isEmpty()
+            ? -1
+            : mj_name2id(m, mjOBJ_SITE, siteName.toUtf8().constData());
+    }
+    return (c.siteId >= 0 && c.siteId < m->nsite) ? c.siteId : -1;
+}
+
 bool MujocoQuickItem::sampleTrackedSiteLocked(QVector3D& worldPos) const {
     if (!m_sim || !m_sim->m_ || !m_sim->d_) return false;
     // 跟踪 site（默认 "tcp"）的当前世界位置。直接读 mjData，不依赖 gizmo 可见性，
     // 所以仿真运行中（gizmo 自动隐藏）外部照样能拿到实时 TCP 位置。
-    const QByteArray nm = m_gizmo.trackedSite().toUtf8();
-    const int sid = mj_name2id(m_sim->m_, mjOBJ_SITE, nm.constData());
-    if (sid < 0 || sid >= m_sim->m_->nsite) return false;
+    // site id 按名字缓存，模型变化时由 ensureNameCacheLocked 复位。
+    ensureNameCacheLocked(m_sim->m_);
+    const int sid = resolveSiteIdLocked(m_sim->m_, m_gizmo.trackedSite());
+    if (sid < 0) return false;
     const mjtNum* xp = m_sim->d_->site_xpos + 3 * sid;
     worldPos = QVector3D(float(xp[0]), float(xp[1]), float(xp[2]));
     return true;
@@ -1394,19 +1480,16 @@ bool MujocoQuickItem::sampleJointValuesLocked(QStringList& names,
     types.clear();
     values.clear();
     if (!m_sim || !m_sim->m_ || !m_sim->d_) return false;
-    const mjModel* m = m_sim->m_;
-    const mjData*  d = m_sim->d_;
-    for (int i = 0; i < m->njnt; ++i) {
-        const int type = m->jnt_type[i];
-        // 只显示单自由度关节：ball / free 的 qpos 是多维的（4 / 7 个数），
-        // 面板一行一个标量，展示它们会误导。
-        if (type != mjJNT_HINGE && type != mjJNT_SLIDE) continue;
-        const char* rawName = mj_id2name(m, mjOBJ_JOINT, i);
-        names.append(rawName ? QString::fromUtf8(rawName)
-                             : QStringLiteral("joint_%1").arg(i));
-        types.append(type);
-        values.append(d->qpos[m->jnt_qposadr[i]]);
-    }
+    ensureNameCacheLocked(m_sim->m_);
+    const ModelNameCache& c = m_nameCache;
+    // 名字 / 类型是模型级常量：COW 共享缓存里的 QStringList，不再每帧 fromUtf8。
+    names = c.panelNames;
+    types = c.panelTypes;
+    const int n = c.panelQposAdr.size();
+    values.resize(n);
+    const mjtNum* qpos = m_sim->d_->qpos;
+    for (int i = 0; i < n; ++i)
+        values[i] = qpos[c.panelQposAdr[i]];
     return true;
 }
 
@@ -2423,14 +2506,20 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
 
 void MujocoQuickItem::sampleTrackedTrajectoriesLocked(const mjModel* m, const mjData* d) {
     if (!m || !d) return;
+    ensureNameCacheLocked(m);
     bool anyChange = false;
     for (TrajectoryState& t : m_trajectories) {
-        // 站点（site）优先于 body：若设置了 site，则解析其当前 id（每次都重新解析，
-        // 以容纳重编译/重加载导致的 id 变动）；否则使用 trackedBodyId。
+        // 站点（site）优先于 body：若设置了 site，则解析其当前 id；否则使用
+        // trackedBodyId。id 只在模型 / 名字缓存变化后重解析（每帧 toUtf8 会分配）。
         QVector3D p;
         bool have = false;
         if (!t.trackedSiteName.isEmpty()) {
-            t.trackedSiteId = mj_name2id(m, mjOBJ_SITE, t.trackedSiteName.toUtf8().constData());
+            if (t.trackedSiteModel != m || t.trackedSiteGen != m_nameCache.gen) {
+                t.trackedSiteId    = mj_name2id(m, mjOBJ_SITE,
+                                                t.trackedSiteName.toUtf8().constData());
+                t.trackedSiteModel = m;
+                t.trackedSiteGen   = m_nameCache.gen;
+            }
             if (t.trackedSiteId >= 0 && t.trackedSiteId < m->nsite) {
                 const mjtNum* xp = d->site_xpos + 3 * t.trackedSiteId;
                 p = QVector3D(float(xp[0]), float(xp[1]), float(xp[2]));
@@ -2647,6 +2736,8 @@ bool MujocoQuickItem::setTrajectoryTrackedBody(int trajectoryId,
         // 设置 body 跟踪时清空 site 跟踪（互斥）。
         t->trackedSiteName.clear();
         t->trackedSiteId  = -1;
+        t->trackedSiteModel = nullptr;
+        t->trackedSiteGen   = -1;
         t->trackedBodyId  = bodyId;
         t->minDistance    = minDistance;
         ok = true;
@@ -2669,6 +2760,9 @@ bool MujocoQuickItem::setTrajectoryTrackedSite(int trajectoryId,
         } else {
             t->trackedSiteId = -1;
         }
+        // 换 name 后 id 失效；下一帧采样时按新模型/新名字重解析一次。
+        t->trackedSiteModel = nullptr;
+        t->trackedSiteGen   = -1;
         t->trackedBodyId = -1;
         t->minDistance   = minDistance;
         ok = true;
@@ -2843,6 +2937,7 @@ QVariantList MujocoQuickItem::addStaticObstacleRequests(const QVariantList& type
 
         mj_deleteSpec(m_editSpec);
         m_editSpec = spec;
+        invalidateNameCache();   // 重编译可能新增 body/geom：名字缓存重建
         for (const QString& bodyName : addedBodyNames) {
             bodyIds.append(mj_name2id(m_sim->m_, mjOBJ_BODY, bodyName.toUtf8().constData()));
         }
@@ -3468,18 +3563,15 @@ bool MujocoQuickItem::externalNarrowPhaseInstalled() const
 }
 
 
-static QList<ContactInfo> buildContactSnapshot(mjModel* m, mjData* d)
+// 接触快照的公共实现：名字解析由 nameOf(objType, id) 提供。无缓存版本每次
+// QString::fromUtf8（用于 setJointsAndDetect 这类偶发调用）；onFrameRendered 走
+// buildContactSnapshotLocked()，名字从 ModelNameCache 取，不再每帧分配。
+template <typename NameFn>
+static QList<ContactInfo> buildContactSnapshotImpl(mjModel* m, mjData* d, NameFn nameOf)
 {
     QList<ContactInfo> result;
     if (!m || !d || d->ncon <= 0) return result;
     result.reserve(d->ncon);
-
-    auto nameOf = [m](int objType, int id) -> QString {
-        if (id < 0) return QString();
-        const char* n = mj_id2name(m, objType, id);
-        return (n && n[0] != '\0') ? QString::fromUtf8(n)
-                                   : QStringLiteral("#%1").arg(id);
-    };
 
     for (int i = 0; i < d->ncon; ++i) {
         const mjContact& c = d->contact[i];
@@ -3509,6 +3601,30 @@ static QList<ContactInfo> buildContactSnapshot(mjModel* m, mjData* d)
         result.append(std::move(info));
     }
     return result;
+}
+
+static QList<ContactInfo> buildContactSnapshot(mjModel* m, mjData* d)
+{
+    auto nameOf = [m](int objType, int id) -> QString {
+        if (id < 0) return QString();
+        const char* n = mj_id2name(m, objType, id);
+        return (n && n[0] != '\0') ? QString::fromUtf8(n)
+                                   : QStringLiteral("#%1").arg(id);
+    };
+    return buildContactSnapshotImpl(m, d, nameOf);
+}
+
+QList<ContactInfo> MujocoQuickItem::buildContactSnapshotLocked(mjModel* m, mjData* d) const
+{
+    ensureNameCacheLocked(m);
+    auto nameOf = [this, m](int objType, int id) -> QString {
+        switch (objType) {
+        case mjOBJ_GEOM: return cachedGeomNameLocked(m, id);
+        case mjOBJ_BODY: return cachedBodyNameLocked(m, id);
+        default:         return QString();
+        }
+    };
+    return buildContactSnapshotImpl(m, d, nameOf);
 }
 
 static bool sameContactInfo(const ContactInfo& lhs, const ContactInfo& rhs)
@@ -4663,7 +4779,7 @@ void MujocoQuickItem::onFrameRendered() {
         std::unique_lock<std::recursive_mutex> lk(m_sim->mtx);
         refreshSceneViewportCache();
         if (m_sim->m_ && m_sim->d_) {
-            contacts = buildContactSnapshot(m_sim->m_, m_sim->d_);
+            contacts = buildContactSnapshotLocked(m_sim->m_, m_sim->d_);
             sampleTrackedTrajectoriesLocked(m_sim->m_, m_sim->d_);
             // 拖动示教 gizmo：可见且非拖动时跟随 TCP 位姿（关节可能被
             // 脚本/UI 其它路径改变），变化时重建 gizmo geom。
@@ -5129,6 +5245,7 @@ void MujocoQuickItem::physicsThreadMain() {
                 sim.Load(mnew, dnew, source.toUtf8().constData());
                 m_historyDepth.store(0);   // 新模型：history 缓冲已重建，回退深度归零
                 std::unique_lock<std::recursive_mutex> lk(sim.mtx);
+                invalidateNameCache();     // 新模型：名字缓存（含 site id）全部失效
                 if (d) mj_deleteData(d);
                 if (m) mj_deleteModel(m);
                 if (m_editSpec) mj_deleteSpec(m_editSpec);
@@ -5162,6 +5279,7 @@ void MujocoQuickItem::physicsThreadMain() {
                 sim.Load(mnew, dnew, sim.filename);
                 m_historyDepth.store(0);   // 新模型：history 缓冲已重建，回退深度归零
                 std::unique_lock<std::recursive_mutex> lk(sim.mtx);
+                invalidateNameCache();     // 新模型：名字缓存（含 site id）全部失效
                 if (d) mj_deleteData(d);
                 if (m) mj_deleteModel(m);
                 if (m_editSpec) mj_deleteSpec(m_editSpec);
