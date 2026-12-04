@@ -1297,9 +1297,10 @@ private:
     // ------------------------------------------------------------------
     // 物理线程在 mj_step/mj_forward 之后（持 sim.mtx）按 d->contact 采样，
     // 每对碰撞 body 取穿透最深处一个点，写入 m_contactMarkerPts（扁平 xyz，
-    // m_contactMarkerMtx 保护）。渲染线程在 onRenderOverlay() 里读一份拷贝，
-    // 用固定像素圆点画在最前面（always-on-top）；闪烁相位用墙钟（steady_clock），
-    // 这样仿真暂停时标记仍继续闪。采样上限防止异常接触爆量。
+    // m_contactMarkerMtx 保护）。渲染线程在 onRenderOverlay() 里只取一次
+    // shared_ptr 快照（O(1)，不再整份拷贝数据），用固定像素圆点画在最前面
+    //（always-on-top）；闪烁相位用墙钟（steady_clock），这样仿真暂停时标记仍
+    // 继续闪。采样上限防止异常接触爆量。
     static constexpr int kMaxContactMarkers = 256;
     // 物理线程调用（须持 sim.mtx）：按当前 d->contact 刷新标记点集。
     void sampleContactMarkersLocked(const mjModel* m, const mjData* d);
@@ -1308,7 +1309,8 @@ private:
     std::atomic<int>    m_contactMarkerMode {0};             // ContactMarkerMode
     std::atomic<int>    m_contactMarkerBlinkMilliHz {2500}; // 闪烁频率（mHz，2.5Hz）
     mutable std::mutex  m_contactMarkerMtx;
-    std::vector<float>  m_contactMarkerPts;        // xyz 扁平（世界坐标）
+    // 不可变快照：生产者整份替换（make_shared），消费者只拷贝指针。
+    std::shared_ptr<const std::vector<float>> m_contactMarkerPts;   // xyz 扁平
     float               m_contactMarkerSizePx = 12.0f;
     QVector4D           m_contactMarkerFill    {1.0f, 0.95f, 0.15f, 1.0f}; // 亮黄
     QVector4D           m_contactMarkerOutline {0.1f, 0.1f, 0.1f, 1.0f};   // 近黑描边
@@ -1317,15 +1319,17 @@ private:
     // ------------------------------------------------------------------
     // 整场景描边（线稿叠加）
     // 物理线程在 mj_step/mj_forward 之后（持 sim.mtx）采样每个 geom 的世界位姿，
-    // 写入 m_outlineSamples（m_outlineMtx 保护，索引 = geomId）；渲染线程按
-    // scn.geoms 的可见集过滤后交给 OutlineRenderer 画进自建 G-buffer。
+    // 发布不可变的 m_outlineSamples 快照（m_outlineMtx 保护，索引 = geomId）；
+    // 渲染线程只取一次 shared_ptr，再按 scn.geoms 的可见集过滤后交给
+    // OutlineRenderer 画进自建 G-buffer。
     // ------------------------------------------------------------------
     // 物理线程调用（须持 sim.mtx）：按当前 mjModel/mjData 刷新 geom 位姿快照。
     void sampleOutlineGeomsLocked(const mjModel* m, const mjData* d);
 
     std::atomic<bool>   m_outlineEnabled {false};
     mutable std::mutex  m_outlineMtx;
-    std::vector<OutlineGeomSample> m_outlineSamples;
+    // 不可变快照：生产者整份替换（make_shared），消费者只拷贝指针。
+    std::shared_ptr<const std::vector<OutlineGeomSample>> m_outlineSamples;
     QVector4D           m_outlineColor {0.0f, 0.0f, 0.0f, 1.0f};
     float               m_outlineWidthPx = 1.2f;
     bool                m_outlineCreases = true;

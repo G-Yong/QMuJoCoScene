@@ -2132,7 +2132,7 @@ void MujocoQuickItem::setContactMarkersEnabled(bool enabled) {
     if (!enabled) {
         // 关闭时立即清空当前标记，避免残留最后一帧的点。
         std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
-        m_contactMarkerPts.clear();
+        m_contactMarkerPts.reset();
     }
 }
 
@@ -2166,7 +2166,7 @@ void MujocoQuickItem::setContactMarkerBlink(float hz) {
 
 int MujocoQuickItem::contactMarkerCount() const {
     std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
-    return static_cast<int>(m_contactMarkerPts.size() / 3);
+    return m_contactMarkerPts ? static_cast<int>(m_contactMarkerPts->size() / 3) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2238,10 +2238,8 @@ float MujocoQuickItem::outlineDepthThreshold() const {
 // 接触也在同一张表里，自然一并计入。采样上限防止异常接触爆量。
 void MujocoQuickItem::sampleContactMarkersLocked(const mjModel* m, const mjData* d) {
     if (!m_contactMarkersEnabled.load()) {
-        if (!m_contactMarkerPts.empty()) {
-            std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
-            m_contactMarkerPts.clear();
-        }
+        std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
+        m_contactMarkerPts.reset();   // 关掉时清空快照（渲染线程下一帧就不画了）
         return;
     }
     if (!m || !d) return;
@@ -2298,7 +2296,8 @@ void MujocoQuickItem::sampleContactMarkersLocked(const mjModel* m, const mjData*
     }
 
     std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
-    m_contactMarkerPts.swap(pts);
+    // 发布不可变快照（move 进 make_shared：顶点缓冲不复制，只多一次控制块分配）。
+    m_contactMarkerPts = std::make_shared<std::vector<float>>(std::move(pts));
 }
 
 // 物理线程（持 sim.mtx）：刷新每个 geom 的世界位姿快照，供渲染线程的描边
@@ -2323,7 +2322,8 @@ void MujocoQuickItem::sampleOutlineGeomsLocked(const mjModel* m, const mjData* d
     }
 
     std::lock_guard<std::mutex> lk(m_outlineMtx);
-    m_outlineSamples.swap(samples);
+    // 发布不可变快照（move 进 make_shared：缓冲不复制，只多一次控制块分配）。
+    m_outlineSamples = std::make_shared<std::vector<OutlineGeomSample>>(std::move(samples));
 }
 
 // 渲染线程：把点云用 GL_POINTS 画进 MuJoCo 离屏 FBO（共享深度，正确互遮挡），
@@ -2374,15 +2374,16 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
     if (m_axisGizmo.alwaysOnTop())
         axisLines = m_axisGizmo.overlayLinesCopy();
 
-    // 碰撞点标记：拷一份点集 + 读样式；闪烁相位用墙钟（steady_clock），这样
-    // 仿真暂停时标记仍继续闪。blinkMilliHz==0 => 常亮；否则半周期内不画。
-    std::vector<float> markerPts;
+    // 碰撞点标记：只取一次不可变快照（O(1)，不再整份拷贝）+ 读样式；闪烁相位用
+    // 墙钟（steady_clock），这样仿真暂停时标记仍继续闪。blinkMilliHz==0 => 常亮；
+    // 否则半周期内不画。
+    std::shared_ptr<const std::vector<float>> markerPts;
     float     markerSizePx = 0.0f;
     QVector4D markerFill, markerOutline;
     bool      markersOn = false;
     {
         std::lock_guard<std::mutex> lk(m_contactMarkerMtx);
-        if (m_contactMarkersEnabled.load() && !m_contactMarkerPts.empty()) {
+        if (m_contactMarkersEnabled.load() && m_contactMarkerPts && !m_contactMarkerPts->empty()) {
             const int mHz = m_contactMarkerBlinkMilliHz.load();
             bool showPhase = true;
             if (mHz > 0) {
@@ -2392,7 +2393,7 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
                 showPhase = std::fmod(t, period) < period * 0.5;  // 前半周期显示
             }
             if (showPhase) {
-                markerPts = m_contactMarkerPts;   // 点数很少，拷贝廉价
+                markerPts = m_contactMarkerPts;   // 指针拷贝，不复制点集
                 markerSizePx = m_contactMarkerSizePx;
                 markerFill = m_contactMarkerFill;
                 markerOutline = m_contactMarkerOutline;
@@ -2401,9 +2402,9 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
         }
     }
 
-    // 整场景描边：拷一份样式 + geom 位姿快照（物理线程写、这里只读）。
+    // 整场景描边：拷样式 + 取 geom 位姿快照（物理线程整份替换、这里只拷指针）。
     OutlineStyle outlineStyle;
-    std::vector<OutlineGeomSample> outlineSamples;
+    std::shared_ptr<const std::vector<OutlineGeomSample>> outlineSamples;
     bool outlineOn = m_outlineEnabled.load(std::memory_order_relaxed);
     if (outlineOn) {
         std::lock_guard<std::mutex> lk(m_outlineMtx);
@@ -2412,9 +2413,9 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
         outlineStyle.creases = m_outlineCreases;
         outlineStyle.creaseAngleDeg = m_outlineCreaseAngleDeg;
         outlineStyle.depthThreshold = m_outlineDepthThreshold;
-        outlineSamples = m_outlineSamples;
+        outlineSamples = m_outlineSamples;   // O(1)
     }
-    outlineOn = outlineOn && !outlineSamples.empty();
+    outlineOn = outlineOn && outlineSamples && !outlineSamples->empty();
 
     // 轨迹线段（useLine=true）：顶点按轨迹各自持有。只查一下有没有内容，真正绘制在
     // beginFrame 之后。放在这个判断之前，否则只有轨迹时会被提前 return 掉。
@@ -2478,7 +2479,7 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
         }
         if (!m_outlineRenderer) m_outlineRenderer.reset(new OutlineRenderer());
         m_outlineRenderer->buildGeometry(overlayCam, outlineModel,
-                                         outlineSamples, visibleGeom);
+                                         *outlineSamples, visibleGeom);
     }
 
     m_pointRenderer->beginFrame(
@@ -2523,9 +2524,9 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
         }
     }
     // 碰撞点标记：点云之后、gizmo 之前；固定像素圆点、关深度（always-on-top）。
-    if (markersOn) {
-        m_pointRenderer->drawMarkers(markerPts.data(),
-                                     static_cast<int>(markerPts.size() / 3),
+    if (markersOn && markerPts) {
+        m_pointRenderer->drawMarkers(markerPts->data(),
+                                     static_cast<int>(markerPts->size() / 3),
                                      markerSizePx, markerFill, markerOutline,
                                      /*depthTest=*/false);
     }
