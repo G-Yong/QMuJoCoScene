@@ -272,13 +272,15 @@ public:
     // 轨迹（尾迹）可视化接口
     // ------------------------------------------------------------------
     // 用于绘制机械臂末端等运动轨迹。每条 trajectory 内部维护一个固定容量的
-    // 点位环形队列：append 新点超过 maxPoints 时丢弃最老点，然后在 user_scn
-    // 尾部用 mjv_connector 重建 N-1 段连线。轨迹仅用于渲染，不参与物理、
-    // 不会保存到 .xml / .mjb，与 addVisualPrimitive 共用 user_scn 但占用
-    // 尾部段，互不影响各自 index。
+    // 点位环形队列：append 新点超过 maxPoints 时丢弃最老点，然后重建 N-1 段连线。
+    // 轨迹仅用于渲染，不参与物理、不会保存到 .xml / .mjb。
     //
-    // useLine = true  → mjGEOM_LINE，width 单位为像素，永远朝向相机；
-    // useLine = false → mjGEOM_CAPSULE，width 单位为米（胶囊半径），受光照。
+    // useLine = true  → 批量 GPU 线段叠加层（GL_LINES），width 单位为像素，永远朝向
+    //                   相机。所有同线宽轨迹合成一次 draw call：线段数量再多也只有
+    //                   O(线宽种数) 次提交（不进 user_scn，故不参与倒影/阴影）。
+    // useLine = false → mjGEOM_CAPSULE，写进 user_scn 尾部（与 addVisualPrimitive
+    //                   共用但占用尾部段，互不影响各自 index），width 单位为米
+    //                   （胶囊半径），受光照/阴影/倒影。
     // 失败返回值：addTrajectory 返回 -1；其余 setter 返回 false（多数情况是
     // trajectoryId 不存在或场景未加载）。
     Q_INVOKABLE int addTrajectory(int maxPoints = 256,
@@ -1133,9 +1135,10 @@ private:
     // m_userScene 的 geoms 排布约定：
     //   [0, m_staticVisualGeomCount)             → addVisualPrimitive 添加的静态几何
     //   [m_staticVisualGeomCount, m_userScene->ngeom)
-    //                                            → 轨迹连线段（每次重建）
+    //                                            → 胶囊轨迹（useLine=false，每次重建）
     // 所有 m_trajectories / m_staticVisualGeomCount 的读写必须在持有 m_sim->mtx
-    // 的前提下进行（与 m_userScene 一致）。点云不占用 user_scn（走独立 GPU 叠加层）。
+    // 的前提下进行（与 m_userScene 一致）。点云和 useLine=true 的轨迹都不占用
+    // user_scn，走独立 GPU 叠加层（点云 GL_POINTS，轨迹 GL_LINES）。
     struct TrajectoryState {
         int       id = -1;
         int       maxPoints = 256;
@@ -1161,6 +1164,19 @@ private:
     int                          m_staticVisualGeomCount = 0;
     std::vector<TrajectoryState> m_trajectories;
     int                          m_nextTrajectoryId = 1;
+
+    // useLine=true 的轨迹线段：按线宽分组的批量顶点数组（xyz + rgba 逐顶点扁平），
+    // 由 onRenderOverlay 用 PointCloudRenderer::drawLines 一次 GL_LINES 画完。
+    // 之所以离开 user_scn：MuJoCo 每帧对每个 mjvGeom 单独走一次固定管线提交，
+    // 开了地面反射还要再画一遍，成本随线段数线性增长，几十条长尾迹就能把帧吃满。
+    // 生产者：rebuildTrajectoryGeomsLocked（持 m_sim->mtx），消费者：渲染线程。
+    struct TrajLineBatch {
+        float              widthPx = 1.0f;
+        std::vector<float> xyz;    // 每顶点 3 float
+        std::vector<float> rgba;   // 每顶点 4 float
+    };
+    std::vector<TrajLineBatch> m_trajLineBatches;
+    mutable std::mutex         m_trajLineMtx;
 
     // 拖动示教 gizmo：状态 + 几何 + 命中 + 拖动数学都在 DragTeachGizmo（见该类）。
     // 本类只做编排：持 m_sim->mtx 后驱动它、用 scn 相机构造 viewProj 传进去、把它的

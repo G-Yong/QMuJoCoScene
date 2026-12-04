@@ -328,6 +328,11 @@ void MujocoQuickItem::closeScene() {
     m_trajectories.clear();
     m_staticVisualGeomCount = 0;
     {
+        // 渲染线程已 join，这里清掉批量线段，避免下次加载前残留旧场景的轨迹。
+        std::lock_guard<std::mutex> lk(m_trajLineMtx);
+        m_trajLineBatches.clear();
+    }
+    {
         std::lock_guard<std::mutex> lk(m_pointCloudMtx);
         m_pointClouds.clear();
     }
@@ -1211,22 +1216,66 @@ void MujocoQuickItem::rebuildTrajectoryGeomsLocked() {
     if (!m_userScene || !m_userScene->geoms) return;
     int g = m_staticVisualGeomCount;
     const int maxg = m_userScene->maxgeom;
-    for (const TrajectoryState& t : m_trajectories) {
-        if (!t.visible || t.points.size() < 2) continue;
-        const int geomType = t.useLine ? mjGEOM_LINE : mjGEOM_CAPSULE;
-        const float color[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
-        for (size_t i = 1; i < t.points.size(); ++i) {
-            if (g >= maxg) break;
-            if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
-            mjvGeom* geom = &m_userScene->geoms[g];
-            mjv_initGeom(geom, geomType, nullptr, nullptr, nullptr, color);
-            mjtNum from[3] = { t.points[i-1].pos.x(), t.points[i-1].pos.y(), t.points[i-1].pos.z() };
-            mjtNum to[3]   = { t.points[i].pos.x(),   t.points[i].pos.y(),   t.points[i].pos.z()   };
-            mjv_connector(geom, geomType, t.width, from, to);
-            ++g;
+
+    // useLine=true 的线段不进 user_scn：MuJoCo 的 GL 渲染器逐 geom 提交（每段一次
+    // 固定管线绘制），开反射时还要再画一遍，成本随线段数线性增长。这里改成按线宽
+    // 分组的批量顶点数组（复用它已分配的 capacity），渲染线程一次 GL_LINES 画完。
+    {
+        std::lock_guard<std::mutex> lineLk(m_trajLineMtx);
+        for (TrajLineBatch& b : m_trajLineBatches) {
+            b.xyz.clear();
+            b.rgba.clear();
         }
-        if (g >= maxg) break;
+        int usedBatches = 0;
+
+        for (const TrajectoryState& t : m_trajectories) {
+            if (!t.visible || t.points.size() < 2) continue;
+            const float color[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
+
+            if (t.useLine) {
+                TrajLineBatch* batch = nullptr;
+                for (int b = 0; b < usedBatches; ++b) {
+                    if (m_trajLineBatches[b].widthPx == t.width) {
+                        batch = &m_trajLineBatches[b];
+                        break;
+                    }
+                }
+                if (!batch) {
+                    if (usedBatches == static_cast<int>(m_trajLineBatches.size()))
+                        m_trajLineBatches.emplace_back();
+                    batch = &m_trajLineBatches[usedBatches++];
+                    batch->widthPx = t.width;
+                }
+                for (size_t i = 1; i < t.points.size(); ++i) {
+                    if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
+                    const QVector3D& a = t.points[i - 1].pos;
+                    const QVector3D& b = t.points[i].pos;
+                    batch->xyz.push_back(a.x()); batch->xyz.push_back(a.y()); batch->xyz.push_back(a.z());
+                    batch->xyz.push_back(b.x()); batch->xyz.push_back(b.y()); batch->xyz.push_back(b.z());
+                    batch->rgba.push_back(color[0]); batch->rgba.push_back(color[1]);
+                    batch->rgba.push_back(color[2]); batch->rgba.push_back(color[3]);
+                    batch->rgba.push_back(color[0]); batch->rgba.push_back(color[1]);
+                    batch->rgba.push_back(color[2]); batch->rgba.push_back(color[3]);
+                }
+                continue;
+            }
+
+            // 胶囊：仍走 user_scn（要光照/阴影，段数一般不多）。
+            for (size_t i = 1; i < t.points.size(); ++i) {
+                if (g >= maxg) break;
+                if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
+                mjvGeom* geom = &m_userScene->geoms[g];
+                mjv_initGeom(geom, mjGEOM_CAPSULE, nullptr, nullptr, nullptr, color);
+                mjtNum from[3] = { t.points[i-1].pos.x(), t.points[i-1].pos.y(), t.points[i-1].pos.z() };
+                mjtNum to[3]   = { t.points[i].pos.x(),   t.points[i].pos.y(),   t.points[i].pos.z()   };
+                mjv_connector(geom, mjGEOM_CAPSULE, t.width, from, to);
+                ++g;
+            }
+            if (g >= maxg) break;
+        }
+        m_trajLineBatches.resize(static_cast<size_t>(usedBatches));
     }
+
     // gizmo 段紧跟轨迹段之后：主 gizmo 写 user_scn / 收集叠加层，返回新 ngeom；
     // 附加轴 gizmo 再接在其后。
     const int afterMain = m_gizmo.rebuildGeoms(m_userScene, g);
@@ -2245,7 +2294,18 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
     }
     outlineOn = outlineOn && !outlineSamples.empty();
 
-    if (!anyVisible && gizmoLines.empty() && axisLines.empty() && !markersOn && !outlineOn)
+    // 轨迹线段（useLine=true）：批量顶点数组。只查一下有没有内容，真正绘制在
+    // beginFrame 之后。放在这个判断之前，否则只有轨迹时会被提前 return 掉。
+    bool anyTrajLines = false;
+    {
+        std::lock_guard<std::mutex> lk(m_trajLineMtx);
+        for (const TrajLineBatch& b : m_trajLineBatches) {
+            if (!b.xyz.empty()) { anyTrajLines = true; break; }
+        }
+    }
+
+    if (!anyVisible && gizmoLines.empty() && axisLines.empty() &&
+        !markersOn && !outlineOn && !anyTrajLines)
         return;
     if (!m_pointRenderer) m_pointRenderer.reset(new PointCloudRenderer());
 
@@ -2326,6 +2386,19 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
     if (outlineOn) {
         if (!m_outlineRenderer) m_outlineRenderer.reset(new OutlineRenderer());
         m_outlineRenderer->composite(targetFbo, overlayCam, outlineStyle);
+    }
+    // 轨迹线段（useLine=true）：与场景/点云共用深度缓冲 → 正确互遮挡；按线宽分组，
+    // 每个线宽一次 GL_LINES（线段数再多也只增加顶点数，不增加 draw call）。
+    // 放在点云之后画，避免写进深度缓冲影响点云倒影的遮挡深度（倒影里不画轨迹）。
+    // 整段持锁：拖拽 append 会在 GUI 线程重建这些数组。
+    if (anyTrajLines) {
+        std::lock_guard<std::mutex> lk(m_trajLineMtx);
+        for (const TrajLineBatch& b : m_trajLineBatches) {
+            if (b.xyz.empty()) continue;
+            m_pointRenderer->drawLines(b.xyz.data(), b.rgba.data(),
+                                       static_cast<int>(b.xyz.size() / 3),
+                                       b.widthPx, /*depthTest=*/true);
+        }
     }
     // 碰撞点标记：点云之后、gizmo 之前；固定像素圆点、关深度（always-on-top）。
     if (markersOn) {

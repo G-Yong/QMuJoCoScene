@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/49a18818-608c-457d-b89a-a16b8b40a035
 - **三线程架构**：渲染线程、物理仿真线程、Qt 主线程各司其职，互不阻塞。
 - **拖拽加载模型**：直接将 `.xml` / `.mjb` 文件拖入窗口即可热切换模型。
 - **独立 GPU 优先**：导出 `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance` 符号，在双显卡笔记本上自动选用独立 GPU。
-- **物体运动轨迹可视化**：`MujocoQuickItem` 提供的 `addTrajectory` / `setTrajectoryTrackedSite` 等接口（见 [`MujocoQuickItem.h`](https://github.com/G-Yong/QMuJoCoScene/blob/master/src/MujocoQuickItem.h)），允许用户在 QML 端创建和管理轨迹对象，实时可视化指定物体的运动轨迹（动态刷新）。
+- **物体运动轨迹可视化**：`MujocoQuickItem` 提供的 `addTrajectory` / `setTrajectoryTrackedSite` 等接口（见 [`MujocoQuickItem.h`](https://github.com/G-Yong/QMuJoCoScene/blob/master/src/MujocoQuickItem.h)），允许用户在 QML 端创建和管理轨迹对象，实时可视化指定物体的运动轨迹（动态刷新）。`useLine=true`（默认）的线段走**批量 GPU 叠加层**：按线宽分组后一次 `GL_LINES` 画完，线段数量不影响 draw call 数；与场景共用深度缓冲、遮挡正确（不参与地面倒影）。`useLine=false` 的胶囊仍走 MuJoCo 场景图元，受光照/阴影/倒影。
 - **拖动示教 gizmo（6-DoF）**：在指定 site（默认 `tcp`）上叠加 rviz 风格的交互手柄（3 个旋转环 + 6 根平移箭头 + 3 个平面拖动块）。`gizmoToolAligned` 切换世界轴 / 工具坐标系对齐，`gizmoConstantScreenSize` + `gizmoScreenSizePx` 让手柄在屏幕上恒定大小，`gizmoAlwaysOnTop` 使其不被场景遮挡。拖动时连续发出 `gizmoPoseEdited(position, orientation)`（位置米 / 世界系四元数），由上层决定如何落点（如 IK）。
 - **表面吸附**：拖动时按住 `Ctrl`（或打开 `gizmoSnapAlwaysOn`）可把 TCP **位置**吸附到最近的物体表面，姿态保持不变。`gizmoSnapThreshold`（米，默认 0.010）内进入吸附，拖离 2× 才脱开；自动排除当前示教机器人自身的连杆与工具；支持 `plane` / `box` / `sphere` / `cylinder` / `capsule` / `ellipsoid` / `mesh` 七类几何。`snapSelfTest()` 返回空串表示几何自检通过。
 - **附加轴 gizmo（变位机）**：`setAdditionalAxes({...})` 给机器人本体之外的 `hinge` / `slide` 关节挂上旋转环或平移箭头，拖动**直接写 qpos**、不经逆解，适合变位机等外部轴。
@@ -70,6 +70,7 @@ Qt 主线程
 | `con_.offColor_r` 是 renderbuffer，不能跨 context 共享也不能作为纹理采样 | 适配器自行创建 `GL_TEXTURE_2D` + 配套 FBO，在 `SwapBuffers` 里把 multisample offFBO blit 解析到该纹理 |
 | `QOpenGLContext` / `QOffscreenSurface` 在渲染线程结束后线程亲和性失效 | 渲染线程退出前调用 `moveToThread(nullptr)` 交出所有权，主线程 `stop()` 再 `moveToThread(currentThread())` 后删除 |
 | 大窗口下旋转 / 移动场景卡顿 | `condition_variable` 帧节拍：每帧渲染后等待 scenegraph 消费，使 mjr 循环速率自动与显示器刷新率对齐 |
+| 轨迹越长帧率越低 | `useLine=true` 的轨迹不进 `user_scn`：按线宽分组后用一次 `GL_LINES` 批量绘制。（MuJoCo 逐 geom 提交、开反射时整场景再画一遍，旧实现每帧成本随线段数线性增长。）`useLine=false` 的胶囊仍写进场景，受光照/阴影/倒影 |
 
 ## 依赖
 
