@@ -1214,55 +1214,94 @@ const MujocoQuickItem::TrajectoryState* MujocoQuickItem::findTrajectory(int traj
     return nullptr;
 }
 
+// 整条重建一条轨迹的线段顶点缓存（O(本轨迹点数)）。要求持 m_trajLineMtx。
+void MujocoQuickItem::rebuildTrajectoryLineBuffersLocked(TrajectoryState& t) {
+    std::vector<float>& xyz  = *t.lineXyz;
+    std::vector<float>& rgba = *t.lineRgba;
+    xyz.clear();
+    rgba.clear();
+    const size_t n = t.points.size();
+    if (n >= 2) {
+        xyz.reserve((n - 1) * 6);
+        rgba.reserve((n - 1) * 8);
+        const float c[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
+        for (size_t i = 1; i < n; ++i) {
+            if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
+            const QVector3D& a = t.points[i - 1].pos;
+            const QVector3D& b = t.points[i].pos;
+            xyz.push_back(a.x()); xyz.push_back(a.y()); xyz.push_back(a.z());
+            xyz.push_back(b.x()); xyz.push_back(b.y()); xyz.push_back(b.z());
+            rgba.push_back(c[0]); rgba.push_back(c[1]); rgba.push_back(c[2]); rgba.push_back(c[3]);
+            rgba.push_back(c[0]); rgba.push_back(c[1]); rgba.push_back(c[2]); rgba.push_back(c[3]);
+        }
+    }
+    t.lineDirty = false;
+}
+
+// 刷新渲染快照：只拷贝 shared_ptr，不碰顶点数据。要求持 m_trajLineMtx。
+void MujocoQuickItem::publishTrajectoryLinesLocked() {
+    m_trajLineBatches.clear();
+    for (const TrajectoryState& t : m_trajectories) {
+        if (!t.useLine || !t.visible || !t.lineXyz || !t.lineRgba) continue;
+        if (t.lineXyz->empty()) continue;   // 还没有线段，不用进快照
+        m_trajLineBatches.push_back(TrajLineBatch{t.id, t.width, t.lineXyz, t.lineRgba});
+    }
+}
+
+// 追加一个点：能就地追加 1 段就返回 true（O(1)）；否则返回 false 让调用方整条重建。
+// 要求持 m_sim->mtx + m_trajLineMtx。
+bool MujocoQuickItem::appendTrajectoryPointLocked(TrajectoryState& t, const QVector3D& p) {
+    const bool gap = t.pendingGap;
+    t.points.push_back({p, gap});
+    t.pendingGap = false;
+    bool dropped = false;
+    while (static_cast<int>(t.points.size()) > t.maxPoints) {
+        t.points.pop_front();
+        dropped = true;
+    }
+
+    if (!t.useLine) {
+        t.lineDirty = true;   // 胶囊：由 rebuildTrajectoryGeomsLocked 写 user_scn
+        return false;
+    }
+    // 环形队列丢掉了最老的段 → 整份顶点偏移都要变，只能整条重建。
+    if (dropped || t.lineDirty) {
+        t.lineDirty = true;
+        return false;
+    }
+    if (!gap && t.points.size() >= 2) {
+        std::vector<float>& xyz  = *t.lineXyz;
+        std::vector<float>& rgba = *t.lineRgba;
+        const QVector3D& a = t.points[t.points.size() - 2].pos;
+        const float c[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
+        xyz.push_back(a.x()); xyz.push_back(a.y()); xyz.push_back(a.z());
+        xyz.push_back(p.x()); xyz.push_back(p.y()); xyz.push_back(p.z());
+        rgba.push_back(c[0]); rgba.push_back(c[1]); rgba.push_back(c[2]); rgba.push_back(c[3]);
+        rgba.push_back(c[0]); rgba.push_back(c[1]); rgba.push_back(c[2]); rgba.push_back(c[3]);
+    }
+    return true;
+}
+
 void MujocoQuickItem::rebuildTrajectoryGeomsLocked() {
     if (!m_userScene || !m_userScene->geoms) return;
     int g = m_staticVisualGeomCount;
     const int maxg = m_userScene->maxgeom;
 
     // useLine=true 的线段不进 user_scn：MuJoCo 的 GL 渲染器逐 geom 提交（每段一次
-    // 固定管线绘制），开反射时还要再画一遍，成本随线段数线性增长。这里改成按线宽
-    // 分组的批量顶点数组（复用它已分配的 capacity），渲染线程一次 GL_LINES 画完。
+    // 固定管线绘制），开反射时还要再画一遍，成本随线段数线性增长。顶点按轨迹各自
+    // 持有（追加点时就地更新），这里只重建 lineDirty 的，再刷新渲染快照。
     {
         std::lock_guard<std::mutex> lineLk(m_trajLineMtx);
-        for (TrajLineBatch& b : m_trajLineBatches) {
-            b.xyz.clear();
-            b.rgba.clear();
-        }
-        int usedBatches = 0;
-
-        for (const TrajectoryState& t : m_trajectories) {
-            if (!t.visible || t.points.size() < 2) continue;
-            const float color[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
-
+        for (TrajectoryState& t : m_trajectories) {
             if (t.useLine) {
-                TrajLineBatch* batch = nullptr;
-                for (int b = 0; b < usedBatches; ++b) {
-                    if (m_trajLineBatches[b].widthPx == t.width) {
-                        batch = &m_trajLineBatches[b];
-                        break;
-                    }
-                }
-                if (!batch) {
-                    if (usedBatches == static_cast<int>(m_trajLineBatches.size()))
-                        m_trajLineBatches.emplace_back();
-                    batch = &m_trajLineBatches[usedBatches++];
-                    batch->widthPx = t.width;
-                }
-                for (size_t i = 1; i < t.points.size(); ++i) {
-                    if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
-                    const QVector3D& a = t.points[i - 1].pos;
-                    const QVector3D& b = t.points[i].pos;
-                    batch->xyz.push_back(a.x()); batch->xyz.push_back(a.y()); batch->xyz.push_back(a.z());
-                    batch->xyz.push_back(b.x()); batch->xyz.push_back(b.y()); batch->xyz.push_back(b.z());
-                    batch->rgba.push_back(color[0]); batch->rgba.push_back(color[1]);
-                    batch->rgba.push_back(color[2]); batch->rgba.push_back(color[3]);
-                    batch->rgba.push_back(color[0]); batch->rgba.push_back(color[1]);
-                    batch->rgba.push_back(color[2]); batch->rgba.push_back(color[3]);
-                }
+                if (t.visible && t.lineDirty)
+                    rebuildTrajectoryLineBuffersLocked(t);
                 continue;
             }
 
             // 胶囊：仍走 user_scn（要光照/阴影，段数一般不多）。
+            if (!t.visible || t.points.size() < 2) continue;
+            const float color[4] = {t.rgba.x(), t.rgba.y(), t.rgba.z(), t.rgba.w()};
             for (size_t i = 1; i < t.points.size(); ++i) {
                 if (g >= maxg) break;
                 if (t.points[i].gapBefore) continue;  // 抬笔：本段不连线
@@ -1275,7 +1314,7 @@ void MujocoQuickItem::rebuildTrajectoryGeomsLocked() {
             }
             if (g >= maxg) break;
         }
-        m_trajLineBatches.resize(static_cast<size_t>(usedBatches));
+        publishTrajectoryLinesLocked();
     }
 
     // gizmo 段紧跟轨迹段之后：主 gizmo 写 user_scn / 收集叠加层，返回新 ngeom；
@@ -2377,13 +2416,13 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
     }
     outlineOn = outlineOn && !outlineSamples.empty();
 
-    // 轨迹线段（useLine=true）：批量顶点数组。只查一下有没有内容，真正绘制在
+    // 轨迹线段（useLine=true）：顶点按轨迹各自持有。只查一下有没有内容，真正绘制在
     // beginFrame 之后。放在这个判断之前，否则只有轨迹时会被提前 return 掉。
     bool anyTrajLines = false;
     {
         std::lock_guard<std::mutex> lk(m_trajLineMtx);
         for (const TrajLineBatch& b : m_trajLineBatches) {
-            if (!b.xyz.empty()) { anyTrajLines = true; break; }
+            if (b.xyz && !b.xyz->empty()) { anyTrajLines = true; break; }
         }
     }
 
@@ -2470,16 +2509,16 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
         if (!m_outlineRenderer) m_outlineRenderer.reset(new OutlineRenderer());
         m_outlineRenderer->composite(targetFbo, overlayCam, outlineStyle);
     }
-    // 轨迹线段（useLine=true）：与场景/点云共用深度缓冲 → 正确互遮挡；按线宽分组，
-    // 每个线宽一次 GL_LINES（线段数再多也只增加顶点数，不增加 draw call）。
+    // 轨迹线段（useLine=true）：与场景/点云共用深度缓冲 → 正确互遮挡；每条轨迹
+    // 一次 GL_LINES（线段数再多也只增加顶点数，不增加 draw call）。
     // 放在点云之后画，避免写进深度缓冲影响点云倒影的遮挡深度（倒影里不画轨迹）。
-    // 整段持锁：拖拽 append 会在 GUI 线程重建这些数组。
+    // 整段持锁：追加点会在 GUI 线程就地改这些顶点数组。
     if (anyTrajLines) {
         std::lock_guard<std::mutex> lk(m_trajLineMtx);
         for (const TrajLineBatch& b : m_trajLineBatches) {
-            if (b.xyz.empty()) continue;
-            m_pointRenderer->drawLines(b.xyz.data(), b.rgba.data(),
-                                       static_cast<int>(b.xyz.size() / 3),
+            if (!b.xyz || !b.rgba || b.xyz->empty() || b.rgba->empty()) continue;
+            m_pointRenderer->drawLines(b.xyz->data(), b.rgba->data(),
+                                       static_cast<int>(b.xyz->size() / 3),
                                        b.widthPx, /*depthTest=*/true);
         }
     }
@@ -2507,7 +2546,8 @@ void MujocoQuickItem::onRenderOverlay(unsigned int targetFbo, int viewWidth, int
 void MujocoQuickItem::sampleTrackedTrajectoriesLocked(const mjModel* m, const mjData* d) {
     if (!m || !d) return;
     ensureNameCacheLocked(m);
-    bool anyChange = false;
+    bool anyIncremental   = false;
+    bool needFullRebuild  = false;
     for (TrajectoryState& t : m_trajectories) {
         // 站点（site）优先于 body：若设置了 site，则解析其当前 id；否则使用
         // trackedBodyId。id 只在模型 / 名字缓存变化后重解析（每帧 toUtf8 会分配）。
@@ -2533,20 +2573,29 @@ void MujocoQuickItem::sampleTrackedTrajectoriesLocked(const mjModel* m, const mj
         if (!have) continue;
         // 即使 minDistance==0 也过滤掉与上一个采样点完全相同的点：
         // 否则在仿真暂停 / 物体静止时，每帧都会 push 一个重复点并触发
-        // rebuildTrajectoryGeomsLocked()，引起不必要的 user_scn 重建，
-        // 与 Qt Quick / mujoco 渲染线程的帧节拍互相挤压导致掉到 ~30fps。
+        // 轨迹重建，与 Qt Quick / mujoco 渲染线程的帧节拍互相挤压导致掉到 ~30fps。
         if (!t.points.empty()) {
             const QVector3D& last = t.points.back().pos;
             const float dist = (p - last).length();
             const float minDist = std::max(float(t.minDistance), 1e-6f);
             if (dist < minDist) continue;
         }
-        t.points.push_back({p, t.pendingGap});
-        t.pendingGap = false;
-        while (static_cast<int>(t.points.size()) > t.maxPoints) t.points.pop_front();
-        anyChange = true;
+        {
+            std::lock_guard<std::mutex> lk(m_trajLineMtx);
+            if (appendTrajectoryPointLocked(t, p))
+                anyIncremental = true;
+            else
+                needFullRebuild = true;
+        }
     }
-    if (anyChange) rebuildTrajectoryGeomsLocked();
+    if (needFullRebuild) {
+        rebuildTrajectoryGeomsLocked();      // 内部会重建 dirty 的并重新发布快照
+    } else if (anyIncremental) {
+        // 顶点已就地追加；快照里的 shared_ptr 指向同一 vector，内容自动可见。
+        // 仍重新发布一次：轨迹可能刚从「无线段」变成「有线段」需要进快照。
+        std::lock_guard<std::mutex> lk(m_trajLineMtx);
+        publishTrajectoryLinesLocked();
+    }
 }
 
 int MujocoQuickItem::addTrajectory(int maxPoints,
@@ -2609,10 +2658,14 @@ bool MujocoQuickItem::appendTrajectoryPoint(int trajectoryId, const QVector3D& p
     withSimulateLocked([&](mujoco::Simulate& sim) {
         TrajectoryState* t = findTrajectory(trajectoryId);
         if (!t) return;
-        t->points.push_back({point, t->pendingGap});
-        t->pendingGap = false;
-        while (static_cast<int>(t->points.size()) > t->maxPoints) t->points.pop_front();
-        rebuildTrajectoryGeomsLocked();
+        bool incremental = false;
+        {
+            std::lock_guard<std::mutex> lk(m_trajLineMtx);
+            incremental = appendTrajectoryPointLocked(*t, point);
+            if (incremental) publishTrajectoryLinesLocked();
+        }
+        // 丢点（环形队列满）/ 胶囊 / 缓存未建：整条重建一次。
+        if (!incremental) rebuildTrajectoryGeomsLocked();
         markUiRefresh(sim);
         ok = true;
     });
@@ -2637,6 +2690,7 @@ bool MujocoQuickItem::clearTrajectoryPoints(int trajectoryId) {
         if (!t) return;
         if (!t->points.empty()) {
             t->points.clear();
+            t->lineDirty = true;
             rebuildTrajectoryGeomsLocked();
             markUiRefresh(sim);
         }
@@ -2684,6 +2738,7 @@ bool MujocoQuickItem::setTrajectoryColor(int trajectoryId, const QVector4D& rgba
         TrajectoryState* t = findTrajectory(trajectoryId);
         if (!t) return;
         t->rgba = rgba;
+        t->lineDirty = true;      // 顶点里烤了颜色，必须整条重建
         rebuildTrajectoryGeomsLocked();
         markUiRefresh(sim);
         ok = true;
@@ -2718,6 +2773,7 @@ bool MujocoQuickItem::setTrajectoryMaxPoints(int trajectoryId, int maxPoints) {
             changed = true;
         }
         if (changed) {
+            t->lineDirty = true;  // 顶点随点集变化，整条重建
             rebuildTrajectoryGeomsLocked();
             markUiRefresh(sim);
         }

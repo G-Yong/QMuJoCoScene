@@ -179,6 +179,10 @@ private:
     unsigned int          m_lineColVbo = 0;
     int                   m_locLineMVP = -1;
 
+    // beginFrame() 设置的场景视口剪裁矩形 + 调用前的剪裁状态（endFrame 恢复）。
+    bool m_scissorWasOn = false;
+    int  m_prevScissor[4] = {0, 0, 0, 0};
+
     // 圆形标记渲染（碰撞点叠加层）：独立 program + 动态 VBO（仅位置）。
     QOpenGLShaderProgram* m_markerProg      = nullptr;
     unsigned int          m_markerVao       = 0;

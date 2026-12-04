@@ -637,6 +637,17 @@ void PointCloudRenderer::beginFrame(unsigned int targetFbo, int viewportW, int v
     // --- GL 状态 -------------------------------------------------------
     gl->glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
     gl->glViewport(0, 0, viewportW, viewportH);
+    // 叠加层只画在 3D 场景视口内：MuJoCo 的左右 UI 侧栏是在 mjr_render 里最后画进
+    // 同一个 FBO 的，而本渲染器在 mjr_render 之后运行 —— 不剪裁的话，超出场景视口的
+    // 轨迹/点云会盖住侧栏面板。endFrame() 恢复调用前的剪裁状态。
+    m_scissorWasOn = gl->glIsEnabled(GL_SCISSOR_TEST);
+    if (m_scissorWasOn)
+        gl->glGetIntegerv(GL_SCISSOR_BOX, reinterpret_cast<GLint*>(m_prevScissor));
+    gl->glEnable(GL_SCISSOR_TEST);
+    if (sceneW > 0 && sceneH > 0)
+        gl->glScissor(sceneX, sceneY, sceneW, sceneH);
+    else
+        gl->glScissor(0, 0, viewportW, viewportH);
     gl->glEnable(GL_DEPTH_TEST);
     gl->glDepthFunc(GL_GEQUAL);          // reverse-Z：与 MuJoCo 一致
     gl->glDepthMask(GL_TRUE);
@@ -789,6 +800,13 @@ void PointCloudRenderer::buildReflectionDepth(float planeZ) {
     const int W = m_viewportW, H = m_viewportH;
     const GLenum noneBuf = GL_NONE;
 
+    // 下面是离屏 pass（深度 blit / 全屏三角形 / 清屏），不能被 beginFrame 设的
+    // 场景视口剪裁矩形限制；结束时按原样恢复。
+    const GLboolean scissorWasOn = gl->glIsEnabled(GL_SCISSOR_TEST);
+    GLint scissorBox[4] = {0, 0, 0, 0};
+    if (scissorWasOn) gl->glGetIntegerv(GL_SCISSOR_BOX, scissorBox);
+    gl->glDisable(GL_SCISSOR_TEST);
+
     // --- 1) 取场景深度到单采样可采样纹理 m_sceneDepthTex ---
     if (useMS) {
         // MuJoCo 深度(MS) → 我们的 MS 深度纹理（同采样数，格式匹配）。
@@ -861,6 +879,12 @@ void PointCloudRenderer::buildReflectionDepth(float planeZ) {
 
     m_reflBuiltThisFrame = true;
     m_reflBuiltPlaneZ = planeZ;
+
+    // 恢复 beginFrame 设的场景视口剪裁（回到主目标 FBO 之后）。
+    if (scissorWasOn) {
+        gl->glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+        gl->glEnable(GL_SCISSOR_TEST);
+    }
 }
 
 void PointCloudRenderer::drawCloud(int cloudId, int style, float pointSize,
@@ -971,6 +995,13 @@ void PointCloudRenderer::endFrame() {
     m_program->release();
     gl->glDisable(GL_PROGRAM_POINT_SIZE);
     gl->glDisable(GL_POINT_SPRITE);
+    // 恢复 beginFrame 之前的剪裁状态（MuJoCo 侧栏剪裁只作用于本叠加层）。
+    if (m_scissorWasOn) {
+        gl->glScissor(m_prevScissor[0], m_prevScissor[1],
+                      m_prevScissor[2], m_prevScissor[3]);
+    } else {
+        gl->glDisable(GL_SCISSOR_TEST);
+    }
     // 深度/混合等状态由下一帧 mjr_render 的 initGL3 重置，无需在此恢复。
 }
 

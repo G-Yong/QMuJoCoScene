@@ -1163,21 +1163,31 @@ private:
         std::deque<TrajPoint> points;
         // 待处理的抬笔标记：下一个入队的点会被标为 gapBefore，随后清除。
         bool      pendingGap = false;
+
+        // useLine=true 的顶点缓存：每段 2 个顶点，xyz / rgba 按顶点扁平。
+        // 追加点且环形队列没丢点时**就地追加**（O(1)，与这条轨迹的长度无关）；
+        // 丢点 / 改颜色 / 改容量等把 lineDirty 置 true，由
+        // rebuildTrajectoryLineBuffersLocked() 整条重建（O(本轨迹点数)）。
+        // 用 shared_ptr 持有：渲染快照只引用它，顶点更新不需要拷贝。
+        std::shared_ptr<std::vector<float>> lineXyz  = std::make_shared<std::vector<float>>();
+        std::shared_ptr<std::vector<float>> lineRgba = std::make_shared<std::vector<float>>();
+        bool lineDirty = true;
     };
 
     int                          m_staticVisualGeomCount = 0;
     std::vector<TrajectoryState> m_trajectories;
     int                          m_nextTrajectoryId = 1;
 
-    // useLine=true 的轨迹线段：按线宽分组的批量顶点数组（xyz + rgba 逐顶点扁平），
-    // 由 onRenderOverlay 用 PointCloudRenderer::drawLines 一次 GL_LINES 画完。
-    // 之所以离开 user_scn：MuJoCo 每帧对每个 mjvGeom 单独走一次固定管线提交，
-    // 开了地面反射还要再画一遍，成本随线段数线性增长，几十条长尾迹就能把帧吃满。
-    // 生产者：rebuildTrajectoryGeomsLocked（持 m_sim->mtx），消费者：渲染线程。
+    // useLine=true 的轨迹线段渲染快照：每条 visible 轨迹一项，只持有顶点缓存的
+    // shared_ptr（不拷贝顶点）。顶点数据由各轨迹的 lineXyz/lineRgba 持有，
+    // 追加点时在锁内就地更新 → 每次 append 不再重建整份顶点数组。
+    // 生产者：rebuildTrajectoryGeomsLocked / publishTrajectoryLinesLocked
+    //（持 m_trajLineMtx + m_sim->mtx），消费者：渲染线程 onRenderOverlay。
     struct TrajLineBatch {
-        float              widthPx = 1.0f;
-        std::vector<float> xyz;    // 每顶点 3 float
-        std::vector<float> rgba;   // 每顶点 4 float
+        int   trajectoryId = -1;
+        float widthPx      = 1.0f;
+        std::shared_ptr<const std::vector<float>> xyz;    // 每顶点 3 float
+        std::shared_ptr<const std::vector<float>> rgba;   // 每顶点 4 float
     };
     std::vector<TrajLineBatch> m_trajLineBatches;
     mutable std::mutex         m_trajLineMtx;
@@ -1326,7 +1336,16 @@ private:
 
     // 必须在 m_sim->mtx 锁内调用：把 m_userScene 尾部的轨迹段全部重建
     //（末尾再让 m_gizmo.rebuildGeoms 追加 gizmo 段并写 ngeom）。
+    // useLine=true 的轨迹只有 lineDirty 的才重建顶点，其余直接复用（O(轨迹条数)）。
     void rebuildTrajectoryGeomsLocked();
+
+    // --- 以下三个额外要求持 m_trajLineMtx（渲染线程同时在读这些顶点）------------
+    // 从 points 整条重建一条轨迹的顶点缓存（O(本轨迹点数)）。
+    void rebuildTrajectoryLineBuffersLocked(TrajectoryState& t);
+    // 刷新渲染快照（只拷贝 shared_ptr，O(轨迹条数)）。
+    void publishTrajectoryLinesLocked();
+    // 追加一个点并尽量就地更新顶点缓存；返回 false 表示调用方需要整条重建。
+    bool appendTrajectoryPointLocked(TrajectoryState& t, const QVector3D& p);
     // 渲染线程专用（uistate 只在该线程被写）：把 3D 场景视口 rect[3] 从 m_sim->uistate
     // 刷新进下面的原子缓存，供 GUI 线程只读复用。
     void refreshSceneViewportCache();
